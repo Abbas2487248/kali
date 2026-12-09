@@ -1,0 +1,276 @@
+name: "SMSM Kali Linux Cloud Terminal"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smsm-kali-cloud
+  cancel-in-progress: true
+
+jobs:
+  run-smsm-kali:
+    name: "SMSM Kali Terminal"
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+
+      # 1. تحميل مستودع SMSM
+      - name: "Checkout SMSM"
+        uses: actions/checkout@v4
+
+      # 2. تثبيت Docker والمتطلبات
+      - name: "Install Dependencies"
+        shell: bash
+        run: |
+          set -e
+
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            docker.io \
+            protobuf-compiler \
+            curl \
+            openssl \
+            openssh-client \
+            tmux \
+            util-linux
+
+          sudo docker info
+
+      # 3. تشغيل Kali Linux
+      - name: "Start Kali Linux"
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          sudo docker pull kalilinux/kali-rolling
+
+          sudo docker rm -f smsm-kali 2>/dev/null || true
+
+          sudo docker run -d \
+            --name smsm-kali \
+            --network host \
+            kalilinux/kali-rolling \
+            tail -f /dev/null
+
+          sudo docker exec smsm-kali bash -lc '
+            apt-get update
+
+            DEBIAN_FRONTEND=noninteractive apt-get install -y \
+              bash \
+              sudo \
+              curl \
+              wget \
+              git \
+              nano \
+              vim \
+              python3 \
+              python3-pip \
+              python3-venv \
+              build-essential \
+              tmux \
+              screen \
+              htop \
+              jq \
+              net-tools \
+              iproute2 \
+              dnsutils \
+              openssh-client \
+              unzip \
+              zip
+          '
+
+          echo "Kali Linux is ready."
+
+      # 4. بناء واجهة SMSM
+      - name: "Build SMSM Frontend"
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          npm ci
+
+          SMSM_STATIC=1 npm run build
+
+      # 5. تثبيت Rust وبناء SMSM
+      - name: "Build SMSM Backend"
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          curl --fail --silent --show-error https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+          source "$HOME/.cargo/env"
+
+          cargo build --release --bin sshx-server --bin sshx
+
+      # 6. تجهيز بيئة SMSM
+      - name: "Configure SMSM"
+        shell: bash
+        env:
+          SMSM_OWNER_PASSWORD: ${{ secrets.SMSM_OWNER_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+
+          if [ -z "${SMSM_OWNER_PASSWORD:-}" ]; then
+            echo "::error::Set SMSM_OWNER_PASSWORD in repository secrets."
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/smsm"
+
+          cat > "$RUNNER_TEMP/smsm/kali-shell" <<'SHELL'
+          #!/usr/bin/env bash
+          exec sudo docker exec -it smsm-kali /bin/bash
+          SHELL
+
+          chmod +x "$RUNNER_TEMP/smsm/kali-shell"
+
+      # 7. تشغيل SMSM وإنشاء جلسة Kali
+      - name: "Launch SMSM Kali Session"
+        shell: bash
+        env:
+          SMSM_OWNER_PASSWORD: ${{ secrets.SMSM_OWNER_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+
+          export PORT=8051
+          export SSHX_SECRET="$(openssl rand -hex 32)"
+
+          export SHELL="$RUNNER_TEMP/smsm/kali-shell"
+
+          echo "Starting SMSM server..."
+
+          # استخدام Pinggy لإنشاء رابط عام
+          ssh \
+            -o StrictHostKeyChecking=no \
+            -o ServerAliveInterval=25 \
+            -o ServerAliveCountMax=2 \
+            -o ExitOnForwardFailure=yes \
+            -p 443 \
+            -R0:localhost:8051 \
+            free.pinggy.io \
+            > "$RUNNER_TEMP/pinggy.log" 2>&1 &
+
+          PINGGY_PID=$!
+
+          PUBLIC_URL=""
+
+          for i in $(seq 1 90); do
+
+            PUBLIC_URL="$(grep -Eo 'https://[A-Za-z0-9-]+\.run\.pinggy-free\.link|https://[A-Za-z0-9-]+\.a\.pinggy\.link|https://[A-Za-z0-9-]+\.a\.free\.pinggy\.link' "$RUNNER_TEMP/pinggy.log" | head -n 1 || true)"
+
+            if [ -n "$PUBLIC_URL" ]; then
+              break
+            fi
+
+            if ! kill -0 "$PINGGY_PID" 2>/dev/null; then
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ -z "$PUBLIC_URL" ]; then
+            cat "$RUNNER_TEMP/pinggy.log"
+            echo "::error::Pinggy tunnel failed."
+            exit 1
+          fi
+
+          echo "Starting SMSM backend..."
+
+          nohup ./target/release/sshx-server \
+            --listen 0.0.0.0 \
+            --port 8051 \
+            --override-origin "$PUBLIC_URL" \
+            > "$RUNNER_TEMP/smsm-server.log" 2>&1 &
+
+          SERVER_PID=$!
+
+          READY=0
+
+          for i in $(seq 1 30); do
+
+            if curl -fsS \
+              --user "owner:$SMSM_OWNER_PASSWORD" \
+              "$PUBLIC_URL/" \
+              -o /dev/null; then
+
+              READY=1
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            cat "$RUNNER_TEMP/smsm-server.log"
+            echo "::error::SMSM server did not become ready."
+            exit 1
+          fi
+
+          echo "Creating Kali terminal session..."
+
+          : > "$RUNNER_TEMP/sshx-client.log"
+
+          nohup env SHELL="$RUNNER_TEMP/smsm/kali-shell" \
+            ./target/release/sshx \
+            --server http://127.0.0.1:8051 \
+            --quiet \
+            > "$RUNNER_TEMP/sshx-client.log" 2>&1 &
+
+          CLIENT_PID=$!
+
+          CLIENT_URL=""
+
+          for i in $(seq 1 45); do
+
+            CLIENT_URL="$(grep -Eo 'https://[^[:space:]]+' "$RUNNER_TEMP/sshx-client.log" | tail -n 1 || true)"
+
+            if [[ "$CLIENT_URL" == *"/s/"* && "$CLIENT_URL" == *"#"* ]]; then
+              break
+            fi
+
+            if ! kill -0 "$CLIENT_PID" 2>/dev/null; then
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [[ "$CLIENT_URL" != *"/s/"* || "$CLIENT_URL" != *"#"* ]]; then
+            cat "$RUNNER_TEMP/sshx-client.log"
+            echo "::error::Kali session creation failed."
+            exit 1
+          fi
+
+          echo "========================================"
+          echo "SMSM WEB:"
+          echo "$PUBLIC_URL"
+          echo ""
+          echo "KALI TERMINAL SESSION:"
+          echo "$CLIENT_URL"
+          echo "========================================"
+
+          {
+            echo "# SMSM Kali Linux"
+            echo
+            echo "SMSM Website: $PUBLIC_URL"
+            echo
+            echo "Username: owner"
+            echo "Password: Repository secret SMSM_OWNER_PASSWORD"
+            echo
+            echo "Kali Terminal Session:"
+            echo "$CLIENT_URL"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "SMSM Kali is running."
+
+          sleep 19800
