@@ -21,6 +21,9 @@ jobs:
       # 1. تحميل مستودع SMSM
       - name: "Checkout SMSM"
         uses: actions/checkout@v4
+        with:
+          repository: Abbas2487248/smsm
+          path: smsm
 
       # 2. تثبيت Docker والمتطلبات
       - name: "Install Dependencies"
@@ -88,6 +91,7 @@ jobs:
 
       # 4. بناء واجهة SMSM
       - name: "Build SMSM Frontend"
+        working-directory: smsm
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -98,6 +102,7 @@ jobs:
 
       # 5. تثبيت Rust وبناء SMSM
       - name: "Build SMSM Backend"
+        working-directory: smsm
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -135,6 +140,7 @@ jobs:
 
       # 7. تشغيل SMSM وإنشاء جلسة Kali
       - name: "Launch SMSM Kali Session"
+        working-directory: smsm
         shell: bash
         env:
           SMSM_OWNER_PASSWORD: ${{ secrets.SMSM_OWNER_PASSWORD }}
