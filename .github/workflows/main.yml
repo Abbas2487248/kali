@@ -23,7 +23,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Abbas2487248/smsm
-          token: ${{ secrets.SMSM_TOKEN }}
           path: smsm
 
       # 2. تثبيت Docker والمتطلبات
