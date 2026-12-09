@@ -92,7 +92,7 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          npm ci
+          npm install --no-audit --no-fund
 
           SMSM_STATIC=1 npm run build
 
